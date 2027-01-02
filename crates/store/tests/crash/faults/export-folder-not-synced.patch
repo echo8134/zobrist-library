@@ -7,7 +7,7 @@ diff --git a/crates/store/src/pgn_export.rs b/crates/store/src/pgn_export.rs
 @@ -117,7 +117,7 @@ pub fn export_pgn(
      drop(file);
      task.begin_publication()?;
-     publish_new(&directory.file(&target)?, &target)?;
+     publish_new_alone(&directory.file(&target)?, &target)?;
 -    let synced = Folder::of(&target).and_then(|folder| folder.sync());
 +    let synced = Folder::of(&target);
      synced.map_err(|error| {

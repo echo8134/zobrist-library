@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use crate::compose::{is_unchanged, replace_alone, take_place};
 use crate::pgn_history::{PgnHistory, SaveTarget};
-use crate::{Folder, Locked, PendingWrite, StagingDirectory, publish_new};
+use crate::writer::publish_new_alone;
+use crate::{Folder, Locked, PendingWrite, StagingDirectory};
 
 /// A PGN change refused before publication.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -961,7 +962,7 @@ impl Staged {
     /// program without it saves there during the check stays as well, and this save is refused. Where
     /// files cannot be exchanged, it is overwritten if it comes between the last look and the rename.
     /// If there was no file at first, one that somebody else has made by then stays, except on a
-    /// drive where [`publish_new`] is refused.
+    /// drive where [`publish_new_alone`] is refused.
     ///
     /// Returns why flushing the folder failed, if it did. The file is there then, but a power cut
     /// could still undo that.
@@ -996,7 +997,7 @@ impl Staged {
         let published = if let Some(original) = &original {
             take_place(&self.directory, &self.path, &self.destination, original)?
         } else {
-            match publish_new(&self.path, &self.destination) {
+            match publish_new_alone(&self.path, &self.destination) {
                 Ok(()) => Some(true),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Some(false),
                 // Some drives have neither hard links nor a rename that keeps an existing file. Any

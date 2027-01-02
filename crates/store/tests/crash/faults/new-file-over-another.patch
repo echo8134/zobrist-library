@@ -4,10 +4,10 @@ Noticed by: stopped_create stopped_pgn_create
 diff --git a/crates/store/src/writer.rs b/crates/store/src/writer.rs
 --- a/crates/store/src/writer.rs
 +++ b/crates/store/src/writer.rs
-@@ -732,7 +732,7 @@ impl DatabaseWriter {
- /// the finished one. It stays if the program is stopped in between. If another program replaces it
- /// in between, what that one has saved is lost.
- pub fn publish_new(prepared: &Path, target: &Path) -> io::Result<()> {
+@@ -750,7 +750,7 @@ fn publish(
+     target: &Path,
+     reserve: impl FnOnce(&Path, &Path) -> io::Result<()>,
+ ) -> io::Result<()> {
 -    match fs::hard_link(prepared, target) {
 +    match fs::rename(prepared, target) {
          // Android refuses every hard link, and some drives have none. The link comes first because

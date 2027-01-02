@@ -9,7 +9,8 @@ use zobrist_core::pgn;
 
 use crate::compose::replace_alone;
 use crate::pgn_file::has_locks;
-use crate::{Database, Folder, Locked, PendingWrite, PgnGameRow, publish_new};
+use crate::writer::publish_new_alone;
+use crate::{Database, Folder, Locked, PendingWrite, PgnGameRow};
 
 /// Totals of a PGN that was written.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -125,7 +126,7 @@ pub fn export_pgn(
     };
     drop(file);
     task.begin_publication()?;
-    publish_new(&directory.file(&target)?, &target)?;
+    publish_new_alone(&directory.file(&target)?, &target)?;
     let synced = Folder::of(&target).and_then(|folder| folder.sync());
     synced.map_err(|error| {
         let problem = "The PGN file is complete, but a power cut could still undo it.";
