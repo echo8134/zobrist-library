@@ -961,7 +961,7 @@ impl Staged {
     /// program without it saves there during the check stays as well, and this save is refused. Where
     /// files cannot be exchanged, it is overwritten if it comes between the last look and the rename.
     /// If there was no file at first, one that somebody else has made by then stays, except on a
-    /// drive that has neither hard links nor a rename that keeps it.
+    /// drive where [`publish_new`] is refused.
     ///
     /// Returns why flushing the folder failed, if it did. The file is there then, but a power cut
     /// could still undo that.
