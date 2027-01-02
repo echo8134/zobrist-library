@@ -14,6 +14,7 @@ use tempfile::TempPath;
 use zobrist_core::game::Game;
 
 use crate::codec::{Decoder, Encoder, damaged};
+use crate::compose::replace_alone;
 use crate::index_file::{Covered, PositionIndex};
 use crate::packing;
 use crate::storage::{
@@ -727,20 +728,92 @@ impl DatabaseWriter {
 
 /// Gives a finished file its name in one step. A file that already has the name is kept, and so is
 /// the finished one if this fails.
+///
+/// exFAT on macOS has no such step. There an empty file takes the name first and is then replaced by
+/// the finished one. It stays if the program is stopped in between. Saves with this library are
+/// refused in between. If a program without it replaces the empty file, what it has saved is lost.
 pub fn publish_new(prepared: &Path, target: &Path) -> io::Result<()> {
+    publish(prepared, target, |prepared, target| {
+        reserve_alone(prepared, target, || ())
+    })
+}
+
+/// The same while the caller already keeps other saves away from this name with [`replace_alone`].
+pub(crate) fn publish_new_alone(prepared: &Path, target: &Path) -> io::Result<()> {
+    publish(prepared, target, |prepared, target| {
+        replace_reserved(prepared, target, || ())
+    })
+}
+
+fn publish(
+    prepared: &Path,
+    target: &Path,
+    reserve: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     match fs::hard_link(prepared, target) {
         // Android refuses every hard link, and some drives have none. The link comes first because
         // other drives have no rename that keeps an existing file.
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
-            let prepared = TempPath::try_from_path(prepared)?;
-            prepared.persist_noclobber(target).map_err(|refused| {
-                // Dropping the path would delete the file.
-                let _kept = refused.path.keep();
-                refused.error
-            })
+            let renamed = TempPath::try_from_path(prepared)?.persist_noclobber(target);
+            let Err(refused) = renamed else {
+                return Ok(());
+            };
+            // Dropping the path would delete the file.
+            let _kept = refused.path.keep();
+            if can_reserve(&refused.error, prepared) {
+                return reserve(prepared, target);
+            }
+            Err(refused.error)
         }
         result => result,
     }
+}
+
+/// Whether this is an exFAT drive, which has no rename that keeps an existing file. On a network drive
+/// another computer can have put a file there that this one does not see yet, and some of those say
+/// that they are attached to this computer. So only the name of the format counts.
+#[cfg(target_os = "macos")]
+fn can_reserve(refused: &io::Error, prepared: &Path) -> bool {
+    use rustix::io::Errno;
+    let is_exfat = |drive: rustix::fs::StatFs| {
+        let name = drive
+            .f_fstypename
+            .iter()
+            .map(|letter| letter.cast_unsigned());
+        name.take_while(|letter| *letter != 0).eq(*b"exfat")
+    };
+    Errno::from_io_error(refused) == Some(Errno::NOTSUP)
+        && rustix::fs::statfs(prepared).is_ok_and(is_exfat)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn can_reserve(_: &io::Error, _: &Path) -> bool {
+    false
+}
+
+/// Reserves the name while no save can take the empty file for a PGN without games.
+fn reserve_alone(prepared: &Path, target: &Path, between: impl FnOnce()) -> io::Result<()> {
+    let _alone = replace_alone(target, true).map_err(|error| {
+        if error.kind() != io::ErrorKind::WouldBlock {
+            return error;
+        }
+        let problem = "Another program is saving a file with this name. Try again.";
+        io::Error::new(io::ErrorKind::WouldBlock, problem)
+    })?;
+    replace_reserved(prepared, target, between)
+}
+
+/// Takes the name with an empty file, which fails if there is one, and replaces only that. The lock
+/// of the name has to be held, because an empty file is a PGN without games.
+fn replace_reserved(prepared: &Path, target: &Path, between: impl FnOnce()) -> io::Result<()> {
+    File::create_new(target)?;
+    between();
+    fs::rename(prepared, target).inspect_err(|_| {
+        // With content it belongs to somebody else.
+        if fs::symlink_metadata(target).is_ok_and(|found| found.len() == 0) {
+            fs::remove_file(target).ok();
+        }
+    })
 }
 
 /// Creates the file of an unfinished collection in a folder beside the target.
@@ -760,4 +833,115 @@ pub(super) fn stage(
 
 fn failed_push() -> io::Error {
     io::Error::other("a previous write to this database failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{add_pgn_game, export_pgn};
+    use std::{env, panic};
+    use zobrist_core::game::{GameBuilder, Outcome};
+    use zobrist_core::rules::ChessPosition;
+
+    const TAKEN: Option<io::ErrorKind> = Some(io::ErrorKind::AlreadyExists);
+
+    fn game() -> Game {
+        GameBuilder::new(Vec::new(), ChessPosition::default()).finish(Outcome::Unknown)
+    }
+
+    /// How a new database, an export and another file that want this name are refused.
+    fn refusals(root: &Path, path: &Path) -> io::Result<[Option<io::ErrorKind>; 3]> {
+        let [source, other] = ["source", "other"].map(|name| root.join(name));
+        if !source.try_exists()? {
+            DatabaseWriter::create(&source)?.finish()?;
+        }
+        fs::write(&other, "other")?;
+        let mut source = Database::open(&source).map_err(io::Error::other)?;
+        let refusals = [
+            DatabaseWriter::create(path).map(drop),
+            export_pgn(&mut source, path, &PendingWrite::default()).map(drop),
+            replace_reserved(&other, path, || ()),
+        ];
+        assert_eq!(fs::read(other)?, b"other");
+        Ok(refusals.map(|refused| refused.err().map(|error| error.kind())))
+    }
+
+    #[test]
+    fn a_reserved_name_is_taken_for_everybody_else() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("reserved.pgn"))?;
+        let [finished, path] = ["finished", "games.pgn"].map(|name| root.0.join(name));
+        fs::write(&finished, "finished")?;
+        reserve_alone(&finished, &path, || {
+            assert_eq!(refusals(&root.0, &path).unwrap(), [TAKEN; 3]);
+            // Only the lock keeps this one away.
+            assert!(add_pgn_game(&path, &game(), None).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"");
+        })?;
+        assert_eq!(fs::read(&path)?, b"finished");
+        assert!(!finished.try_exists()?);
+        assert_eq!(refusals(&root.0, &path)?, [TAKEN; 3]);
+        assert_eq!(fs::read(&path)?, b"finished");
+        Ok(())
+    }
+
+    #[test]
+    fn a_name_that_a_save_holds_cannot_be_reserved() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("held.pgn"))?;
+        let [finished, path] = ["finished", "games.pgn"].map(|name| root.0.join(name));
+        fs::write(&finished, "finished")?;
+        let save = replace_alone(&path, true)?;
+        let refused = reserve_alone(&finished, &path, || ()).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+        assert!(!path.try_exists()?);
+        drop(save);
+        reserve_alone(&finished, &path, || ())?;
+        assert_eq!(fs::read(&path)?, b"finished");
+        // No lock stays.
+        assert_eq!(fs::read_dir(&root.0)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_program_that_stops_with_a_reserved_name_leaves_an_empty_file() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("stopped.pgn"))?;
+        let [finished, path] = ["finished", "games.pgn"].map(|name| root.0.join(name));
+        fs::write(&finished, "finished")?;
+        let stop = || panic::resume_unwind(Box::new("stopped"));
+        let stopped = panic::catch_unwind(|| replace_reserved(&finished, &path, stop));
+        assert!(stopped.is_err());
+        assert_eq!(fs::read(&finished)?, b"finished");
+        assert_eq!(fs::read(&path)?, b"");
+        assert_eq!(refusals(&root.0, &path)?, [TAKEN; 3]);
+        // For a save it is a PGN file without games.
+        assert_eq!(add_pgn_game(&path, &game(), None)?.0.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_rename_gives_a_reserved_name_back() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("failed.pgn"))?;
+        let [missing, path] = ["missing", "games.pgn"].map(|name| root.0.join(name));
+        let failed = replace_reserved(&missing, &path, || ()).unwrap_err();
+        assert_eq!(failed.kind(), io::ErrorKind::NotFound);
+        assert!(!path.try_exists()?);
+        // What somebody else has written there stays.
+        assert!(replace_reserved(&missing, &path, || fs::write(&path, "theirs").unwrap()).is_err());
+        assert_eq!(fs::read(&path)?, b"theirs");
+        Ok(())
+    }
+
+    /// `tests/exfat.rs` tries it on exFAT. No other drive may get there, also if it is attached.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_drive_that_is_not_exfat_gets_no_empty_file_first() {
+        let unsupported = io::Error::from_raw_os_error(45);
+        for drive in [
+            env::temp_dir(),
+            "/System/Volumes/Data/home".into(),
+            "/dev".into(),
+        ] {
+            assert!(drive.exists(), "{drive:?}");
+            assert!(!can_reserve(&unsupported, &drive), "{drive:?}");
+        }
+    }
 }

@@ -12,4 +12,4 @@ diff --git a/crates/store/src/pgn_export.rs b/crates/store/src/pgn_export.rs
 +    drop(lock()?);
      drop(file);
      task.begin_publication()?;
-     publish_new(&directory.file(&target)?, &target)?;
+     publish_new_alone(&directory.file(&target)?, &target)?;
