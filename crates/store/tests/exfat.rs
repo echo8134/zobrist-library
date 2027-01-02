@@ -4,11 +4,12 @@
 
 use std::collections::BTreeSet;
 use std::error::Error;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::Barrier;
 use std::thread::ScopedJoinHandle;
-use std::{env, fs, io, thread};
+use std::{env, io, thread};
 
 use tempfile::TempPath;
 use zobrist_core::game::{Game, GameBuilder, Outcome, Tag};
@@ -141,6 +142,24 @@ fn is_refused(created: io::Result<()>, path: &Path) -> Answer {
     }
 }
 
+/// While a game is saved into a PGN file, nothing else may take its name. That save would take an
+/// empty file there for a PGN without games, and its game would be replaced.
+fn is_kept_away(put: &dyn Fn(&Path) -> io::Result<()>, path: &Path) -> Answer {
+    let name = path.file_name().and_then(|name| name.to_str());
+    let lock = path.with_file_name(format!(".{}.zobrist-lock", name.ok_or("no name")?));
+    let save = File::create_new(&lock)?;
+    save.lock()?;
+    let refused = put(path);
+    drop(save);
+    fs::remove_file(&lock)?;
+    expect(&path.try_exists()?, &false)?;
+    match refused {
+        Ok(()) => Err("it did not look for the lock".into()),
+        Err(error) if error.to_string().starts_with("Another program is saving") => Ok(()),
+        Err(error) => Err(format!("refused with another reason: {error}").into()),
+    }
+}
+
 /// One of them gets the name, and the others hear that it is taken.
 fn several_at_once(path: &Path) -> Answer {
     let names = ["Ada", "Bea", "Cleo", "Dora"];
@@ -168,6 +187,8 @@ fn several_at_once(path: &Path) -> Answer {
         match created {
             Ok(()) => first.push(name.to_owned()),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            // It came while the first one still held the name.
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(error.into()),
         }
     }
@@ -261,6 +282,9 @@ fn new_files_appear_on_exfat_and_replace_nothing() {
         check(&format!("taken-{name}"), "where a file is", &|path| {
             fs::write(path, "theirs")?;
             is_refused(put(path), path)
+        });
+        check(&format!("held-{name}"), "while a save holds it", &|path| {
+            is_kept_away(put, path)
         });
     }
     check("first.pgn", "two games", &|path| {
