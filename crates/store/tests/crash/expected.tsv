@@ -82,7 +82,7 @@ stopped/last-moment	stops=26	stops=26
 stopped/pgn-no-locks	stops=130 saves-of-others=107 refused-others=22	stops=130 saves-of-others=107 refused-others=22
 stopped/pgn-locks-for-first	stops=164 saves-of-others=128 refused-others=35	stops=164 saves-of-others=128 refused-others=35
 stopped/pgn-locks-for-other	stops=131 saves-of-others=108 refused-others=22	stops=131 saves-of-others=108 refused-others=22
-stopped/pgn-export	stops=11 exports=4 saves=4	stops=11 exports=4 saves=4
+stopped/pgn-export	stops=17 exports=10 saves=4	stops=17 exports=10 saves=4
 killed/pgn-no-locks	kills=130 left-locks=22	kills=130 left-locks=22
 killed/pgn-in-a-row	kills=25	kills=25
 failed-lock/all	operations=3 refusals=20	operations=3 refusals=20

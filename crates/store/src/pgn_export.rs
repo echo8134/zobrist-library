@@ -7,7 +7,7 @@ use std::path::{Path, absolute};
 use zobrist_core::game::Game;
 use zobrist_core::pgn;
 
-use crate::compose::replace_alone;
+use crate::compose::{lock_of, replace_alone};
 use crate::pgn_file::has_locks;
 use crate::{Database, Folder, Locked, PendingWrite, PgnGameRow, publish_new};
 
@@ -100,12 +100,28 @@ pub fn export_pgn(
     if target.symlink_metadata().is_ok() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
-    // A PGN file holds only the games.
-    database.verify_games().map_err(io::Error::other)?;
     let (directory, file) = task.stage(&target, |directory| {
         let file = File::create_new(directory.file(&target)?)?;
         Ok((directory, file))
     })?;
+    let has_locks = has_locks(&file)?;
+    // A game that is being saved into a new file of this name must not overwrite the export.
+    let lock = || match replace_alone(&target, has_locks) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            let problem = "Another program is saving a file with this name. Try again.";
+            Err(io::Error::other(problem))
+        }
+        alone => alone,
+    };
+    // What is in the way now would stop the export at its end. Where nothing is, a lock could only
+    // disturb: another save that begins now, or this export, if a virus scanner still has it open at
+    // the end.
+    let found = lock_of(&target)?.symlink_metadata();
+    if !found.is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        drop(lock()?);
+    }
+    // A PGN file holds only the games.
+    database.verify_games().map_err(io::Error::other)?;
     let mut output = BufWriter::new(file);
     let mut export = PgnExport::new(&mut output);
     for game in database.games().map_err(io::Error::other)? {
@@ -115,14 +131,7 @@ pub fn export_pgn(
     let report = export.finish()?;
     let file = Locked(output.into_inner()?);
     file.sync_all()?;
-    // A game that is being saved into a new file of this name must not overwrite the export.
-    let _alone = match replace_alone(&target, has_locks(&file)?) {
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            let problem = "Another program is saving a file with this name. Try again.";
-            return Err(io::Error::other(problem));
-        }
-        alone => alone?,
-    };
+    let _alone = lock()?;
     drop(file);
     task.begin_publication()?;
     publish_new(&directory.file(&target)?, &target)?;
@@ -132,4 +141,42 @@ pub fn export_pgn(
         io::Error::new(error.kind(), format!("{problem} {error}"))
     })?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DatabaseWriter, StagingDirectory};
+    use std::sync::atomic::Ordering;
+    use std::{env, fs};
+    use zobrist_core::game::{GameBuilder, Outcome};
+    use zobrist_core::rules::ChessPosition;
+
+    /// Nobody waits for a large export that nothing can come of.
+    #[test]
+    fn an_export_reads_no_game_while_a_lock_is_in_its_way() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("locked-export.pgn"))?;
+        let [source, target, lock] =
+            ["source", "games.pgn", ".games.pgn.zobrist-lock"].map(|name| root.0.join(name));
+        let mut writer = DatabaseWriter::create(&source)?;
+        let game = GameBuilder::new(Vec::new(), ChessPosition::default());
+        writer.push(&game.finish(Outcome::Unknown))?;
+        writer.finish()?;
+        let mut database = Database::open(&source).map_err(io::Error::other)?;
+        let opened = database.source.bytes_read.load(Ordering::Relaxed);
+        let mut refused = |said: &str| {
+            let error = export_pgn(&mut database, &target, &PendingWrite::default()).unwrap_err();
+            assert!(error.to_string().contains(said), "{error}");
+            assert_eq!(database.source.bytes_read.load(Ordering::Relaxed), opened);
+        };
+        let save = replace_alone(&target, true)?;
+        refused("Another program is saving a file with this name.");
+        drop(save);
+        fs::write(&lock, "my notes")?;
+        refused("is in the way");
+        fs::remove_file(&lock)?;
+        export_pgn(&mut database, &target, &PendingWrite::default())?;
+        assert_eq!(fs::read_dir(&root.0)?.count(), 2);
+        Ok(())
+    }
 }

@@ -1,0 +1,15 @@
+An export only looks whether a lock is in its way, but does not hold it while its file gets its name.
+Noticed by: stopped_pgn_export
+
+diff --git a/crates/store/src/pgn_export.rs b/crates/store/src/pgn_export.rs
+--- a/crates/store/src/pgn_export.rs
++++ b/crates/store/src/pgn_export.rs
+@@ -126,7 +126,7 @@ pub fn export_pgn(
+     let report = export.finish()?;
+     let file = Locked(output.into_inner()?);
+     file.sync_all()?;
+-    let _alone = lock()?;
++    drop(lock()?);
+     drop(file);
+     task.begin_publication()?;
+     publish_new(&directory.file(&target)?, &target)?;

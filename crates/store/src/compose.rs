@@ -1274,6 +1274,15 @@ fn take_over_lock(
     })
 }
 
+/// Where the lock of a PGN file is while somebody saves it.
+pub(super) fn lock_of(path: &Path) -> io::Result<PathBuf> {
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = name.to_string_lossy();
+    // The longest names leave no room for more. Files whose names begin alike can share a lock.
+    let name = &name[..name.floor_char_boundary(100)];
+    Ok(path.with_file_name(format!(".{name}.zobrist-lock")))
+}
+
 /// Stops other replacements of this file while the result exists, or fails with
 /// [`io::ErrorKind::WouldBlock`] during another one. Whatever gives a PGN file its
 /// name takes this lock. One on the file itself would end before the new one is in its place, and on
@@ -1285,11 +1294,7 @@ fn take_over_lock(
 pub(super) fn replace_alone(path: &Path, has_locks: bool) -> io::Result<ReplaceLock> {
     #[cfg(windows)]
     const DELETE_ON_CLOSE: u32 = 0x0400_0000;
-    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let name = name.to_string_lossy();
-    // The longest names leave no room for more. Files whose names begin alike can share a lock.
-    let name = &name[..name.floor_char_boundary(100)];
-    let path_of_lock = path.with_file_name(format!(".{name}.zobrist-lock"));
+    let path_of_lock = lock_of(path)?;
     if !has_locks {
         let own = path_of_lock.join(format!("{:x}", getrandom::u64()?));
         match fs::create_dir(&path_of_lock) {

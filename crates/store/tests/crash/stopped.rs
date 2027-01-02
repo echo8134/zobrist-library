@@ -9,10 +9,7 @@ use std::{fs, io, slice, thread};
 
 use zobrist_core::game::Game;
 use zobrist_core::pgn::write_game;
-use zobrist_store::{
-    Database, DatabaseWriter, PendingWrite, PgnHistory, add_pgn_game, append_database_game,
-    export_pgn, pgn_states,
-};
+use zobrist_store::{DatabaseWriter, PgnHistory, add_pgn_game, append_database_game, pgn_states};
 
 use crate::killed::lock_of;
 use crate::plan::{
@@ -470,56 +467,70 @@ pub fn stop_without_locks(name: &str) -> Result<Counts> {
     Ok(counts)
 }
 
-/// A program saves a game into a new PGN file while another one exports to the same path. The first
-/// one stands still after each of its looks at files in turn. Its drive cannot give a file a name
-/// that is free, or fails to, so a rename follows its last look.
+/// A program saves a game into a new PGN file while another one exports to the same path. The export
+/// stands still after its first write or right before its file gets its name, and the save after each
+/// of its looks at files in turn, until the export has ended. The drive of the save cannot give a file
+/// a name that is free, or fails to, so a rename follows its last look.
 pub fn export_meanwhile(name: &str) -> Result<Counts> {
-    const PLAN: &str = "pgn-one/new";
-    let plan = Plan::named(PLAN)?;
+    const SAVE: &str = "pgn-one/new";
+    const EXPORT: &str = "export/small";
+    let (plan, export) = (Plan::named(SAVE)?, Plan::named(EXPORT)?);
     let folder = Directory::new(name)?;
-    let (root, log, report) = (folder.root(), folder.beside("log"), folder.beside("report"));
-    let start = plan.start(&root)?;
-    let (path, source) = (root.join(PGN), folder.beside("source"));
-    let (own, exported) = (
-        plan.expected()?[1][PGN].games().to_vec(),
-        vec![game(9000, 1, 40)?],
-    );
-    let mut writer = DatabaseWriter::create(&source)?;
-    writer.push(&exported[0])?;
-    writer.finish()?;
+    let (root, path) = (folder.root(), folder.root().join(PGN));
+    let start = export.start(&root)?;
+    let games_of = |plan: &Plan| -> Result<_> { Ok(plan.expected()?[1][PGN].games().to_vec()) };
+    let (own, exported) = (games_of(&plan)?, games_of(&export)?);
+    let (calls, _) = save(EXPORT, &folder, &start, &[])?;
+    let first = |name| calls.iter().position(|call| call.name == name);
+    let written = first("write").ok_or("the export writes nothing")?;
+    let named = first("linkat").ok_or("the export links nothing")?;
+    let [logs, reports] = ["log", "report"]
+        .map(|kind| ["save", "export"].map(|program| folder.beside(&format!("{program}-{kind}"))));
     let mut counts = Counts::new();
-    for error in ["EPERM", "EIO"] {
+    for (call, error) in [&calls[written], &calls[named - 1]]
+        .into_iter()
+        .flat_map(|call| ["EPERM", "EIO"].map(|error| (call, error)))
+    {
         let mut refusals = plan.unknown.clone();
         let link = refusals.iter_mut().find(|refusal| refusal.call == "linkat");
         link.ok_or("links work")?.error = error;
         for look in UNCOUNTED + 1.. {
             write_tree(&root, &start)?;
-            fs::write(&report, "")?;
-            let command = saver(PLAN, &root, &report)?;
-            let Some(stopped) = Stopped::after(&log, &refusals, "statx", look, &command)? else {
+            for report in &reports {
+                fs::write(report, "")?;
+            }
+            let command = saver(EXPORT, &root, &reports[1])?;
+            let exporting = Stopped::after(&logs[1], &[], &call.name, call.number, &command)?;
+            let exporting = exporting.ok_or("the export did not stop")?;
+            let command = saver(SAVE, &root, &reports[0])?;
+            let Some(saving) = Stopped::after(&logs[0], &refusals, "statx", look, &command)? else {
                 break;
             };
-            let mut database = Database::open(&source)?;
-            let export = export_pgn(&mut database, &path, &PendingWrite::default());
-            stopped.go_on()?;
-            let reports = fs::read_to_string(&report)?;
+            exporting.go_on()?;
+            saving.go_on()?;
+            let [save, export] = reports.each_ref().map(fs::read_to_string);
+            let (save, export) = (save?, export?);
+            let [is_saved, is_exported] =
+                [&save, &export].map(|said| said.lines().any(|line| line == "done"));
             let games = fs::read(&path).map_or(Ok(Vec::new()), |bytes| read_pgn(&bytes));
-            let what = format!("{name}, look {look}, links fail with {error}");
+            let what = format!(
+                "{name}, export after {}, look {look}, links fail with {error}",
+                call.text
+            );
             let games = games.map_err(|problem| fault(format!("{what}: {problem}")))?;
-            let saved = reports.lines().any(|line| line == "done");
-            let expected = [export.is_ok().then_some(&exported), saved.then_some(&own)];
+            let expected = [is_exported.then_some(&exported), is_saved.then_some(&own)];
             let expected = expected.into_iter().flatten().flatten().cloned();
             // Only the first error says that the drive cannot do it.
-            if games != expected.collect::<Vec<_>>() || saved && error == "EIO" {
+            if games != expected.collect::<Vec<_>>() || is_saved && error == "EIO" {
                 return Err(fault(format!(
-                    "{what}: {} games are there. The save says {reports:?}, and the export \
+                    "{what}: {} games are there. The save says {save:?}, and the export \
                      {export:?}",
                     games.len()
                 )));
             }
             *counts.entry("stops").or_default() += 1;
-            *counts.entry("exports").or_default() += u64::from(export.is_ok());
-            *counts.entry("saves").or_default() += u64::from(saved);
+            *counts.entry("exports").or_default() += u64::from(is_exported);
+            *counts.entry("saves").or_default() += u64::from(is_saved);
         }
     }
     Ok(counts)
