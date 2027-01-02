@@ -32,6 +32,9 @@ jobs:
       # The crash tests record every call of a save with it.
       - run: sudo apt-get update --quiet && sudo apt-get install --yes --no-install-recommends strace
       - run: scripts/check.sh --all
+      # The web client compiles this crate to WebAssembly, and no other check builds it that way.
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo clippy --package zobrist-core --target wasm32-unknown-unknown --all-features --locked -- -D warnings
 
   # The gate above runs on Linux. These run the same tests on the other two systems that Zobrist is
   # released for, where saving, locking and replacing a file work differently.
@@ -51,6 +54,9 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
           fallback: none
+      # A lint sees only the code of the system that it runs on, and each of these has its own code
+      # for putting a file in place.
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo nextest run --workspace --all-features --locked
       - run: cargo test --workspace --doc --all-features --locked
 

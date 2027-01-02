@@ -136,7 +136,8 @@ pub fn change_every_byte(name: &str) -> Result<Counts> {
     });
     let mut counts = Counts::new();
     for result in results {
-        for (what, count) in result.map_err(|_| "a thread has panicked")?? {
+        let counted = result.map_err(|_| fault(format!("{name}: a thread has panicked")))?;
+        for (what, count) in counted? {
             *counts.entry(what).or_default() += count;
         }
     }
@@ -153,7 +154,8 @@ fn change_bytes<'a>(
     fs::write(path, &original.bytes)?;
     // Otherwise it would not mean anything that the library refuses a changed file.
     let is_sound = || -> Result<()> {
-        if !check(path, original, 0, 1, &mut Counts::new())? {
+        let right = check(path, original, 0, 1, &mut Counts::new());
+        if !right.map_err(|problem| fault(format!("{name} without a change: {problem}")))? {
             return Err("the library refuses the sound file".into());
         }
         Ok(fs::write(path, &original.bytes)?)
