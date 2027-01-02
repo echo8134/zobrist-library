@@ -185,6 +185,8 @@ files variant store::PgnWriteConflict GameChanged
 files method store::PgnWriteConflict from_io_error
 questions enum store RatedPlayers
 questions variant store::RatedPlayers Both One Average
+-unused enum store RescuedSave
+-unused variant store::RescuedSave Last AtTheEnd AtTheEnd.field.saved Earlier Earlier.field.saved Earlier.field.games_in_last_save
 files fn store add_pgn_game
 games fn store append_database_game back_up_database copy_games export_pgn import_pgn list_pgn_games read_listed_pgn_games replace_database_game
 files fn store add_pgn_games delete_pgn_game pgn_states prepare_pgn_restore problem_line read_pgn_entries read_pgn_game replace_pgn_game resolve_file restore_pgn_state
@@ -193,6 +195,14 @@ studies fn store build_reference
 files fn store compose_collection import_pgn_export_for_task import_pgn_for_task import_pgn_text_for_task publish_new zip_pgns
 notation fn store pgn_eco pgn_rating pgn_year
 legacy fn store upgrade_database
+-unused fn store rescue_games
+-unused struct store Rescue IncompleteGame Lacks MaybeWrongGame MissingGames
+-unused structfield store::Rescue games incomplete maybe_wrong missing save
+-unused method store::Rescue is_complete missing_games
+-unused structfield store::IncompleteGame number new_number lacks
+-unused structfield store::Lacks tags unnamed_tags annotations
+-unused structfield store::MaybeWrongGame number new_number
+-unused structfield store::MissingGames numbers known_tags
 history struct store AddedGames
 history structfield store::AddedGames added skipped left_out
 questions struct store AnnotationQuery

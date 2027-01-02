@@ -26,7 +26,7 @@ pub(super) const ANNOTATED: u8 = 16;
 
 /// Room beyond the limit of the PGN reader. It keeps the part that reached the limit, and a player
 /// can add to such a game before it is stored.
-const MAX_STORED_GAME_SIZE: usize = 2 * MAX_GAME_SIZE;
+pub(super) const MAX_STORED_GAME_SIZE: usize = 2 * MAX_GAME_SIZE;
 
 pub(super) const END_GAME: u8 = 0;
 pub(super) const MAIN_MOVE: u8 = 1;
@@ -495,6 +495,25 @@ impl Header {
     pub(super) fn annotated(&self) -> bool {
         self.flags & ANNOTATED != 0
     }
+
+    /// Reads the moves of the game that the builder has started, and its annotations if they are
+    /// given.
+    pub(super) fn read_game(
+        &self,
+        mut builder: GameBuilder,
+        moves: &mut impl Read,
+        annotations: Option<&mut impl BufRead>,
+    ) -> io::Result<Game> {
+        let mut moves = moves.take(self.moves);
+        if let Some(annotations) = annotations {
+            read_annotations(annotations, &mut moves, &mut builder)?;
+        } else {
+            while moves.limit() > 0 {
+                read_move(&mut moves, &mut builder)?;
+            }
+        }
+        Ok(builder.finish(self.result))
+    }
 }
 
 pub(super) struct PositionRecord {
@@ -940,19 +959,13 @@ impl<'file> Decoder<'file> {
         }
         let header = self.header()?;
         let start = header.start(&mut self.games)?;
-        let mut builder = GameBuilder::new(self.read_tags()?, start);
-        let mut moves = self.moves.by_ref().take(header.moves);
-        if header.annotated() {
-            read_annotations(&mut self.annotations, &mut moves, &mut builder)?;
-        } else {
-            while moves.limit() > 0 {
-                read_move(&mut moves, &mut builder)?;
-            }
-        }
+        let builder = GameBuilder::new(self.read_tags()?, start);
+        let annotations = header.annotated().then_some(&mut self.annotations);
+        let game = header.read_game(builder, &mut self.moves, annotations)?;
         if self.remaining == 0 {
             self.check_end()?;
         }
-        Ok(Some(builder.finish(header.result)))
+        Ok(Some(game))
     }
 
     pub(super) fn check_end(&mut self) -> io::Result<()> {
@@ -1046,7 +1059,7 @@ fn check_size(builder: &GameBuilder) -> io::Result<()> {
 }
 
 /// Steps over the instructions of one game. Reading the game checks what they mean.
-fn skip_annotations(annotations: &mut impl BufRead) -> io::Result<()> {
+pub(super) fn skip_annotations(annotations: &mut impl BufRead) -> io::Result<()> {
     loop {
         let operand = match read_bytes(annotations)? {
             [END_GAME] => return Ok(()),
@@ -1194,12 +1207,21 @@ pub(super) fn visit_tags(
     check_ends([&mut games])
 }
 
-fn read_dictionary(mut part: impl BufRead) -> io::Result<Vec<Box<str>>> {
+fn read_dictionary(part: impl BufRead) -> io::Result<Vec<Box<str>>> {
+    let (entries, end) = read_texts(part);
+    end.map(|()| entries)
+}
+
+/// Reads the texts of a part up to its end, or up to the first one that cannot be read.
+pub(super) fn read_texts(mut part: impl BufRead) -> (Vec<Box<str>>, io::Result<()>) {
     let mut entries = Vec::new();
-    while !part.fill_buf()?.is_empty() {
-        entries.push(read_string(&mut part, usize::MAX)?.into_boxed_str());
-    }
-    Ok(entries)
+    let end = (|| {
+        while !part.fill_buf()?.is_empty() {
+            entries.push(read_string(&mut part, usize::MAX)?.into_boxed_str());
+        }
+        Ok(())
+    })();
+    (entries, end)
 }
 
 fn read_reference<'a>(part: &mut impl BufRead, dictionary: &'a [Box<str>]) -> io::Result<&'a str> {
