@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use std::{fs, slice, thread};
+use std::{fs, io, slice, thread};
 
 use zobrist_core::game::Game;
 use zobrist_core::pgn::write_game;
@@ -59,11 +59,8 @@ pub fn stop_at_each_call(name: &str) -> Result<Counts> {
         write_tree(&root, &start)?;
         fs::write(&report, "")?;
         let command = saver(&plan_name, &root, &report)?;
-        let Some(stopped) = Stopped::after(&log, &plan.unknown, &call.name, call.number, &command)?
-        else {
-            *counts.entry("missed-stops").or_default() += 1;
-            continue;
-        };
+        let stopped = Stopped::after(&log, &plan.unknown, &call.name, call.number, &command)?;
+        let stopped = stopped.ok_or_else(|| format!("no stop after {}", call.text))?;
         let saved = save_other(&path, &other);
         stopped.go_on()?;
         *counts.entry("stops").or_default() += 1;
@@ -84,10 +81,11 @@ pub fn stop_at_each_call(name: &str) -> Result<Counts> {
             return Err(fault(format!("{what}: it could not read")));
         }
         let mut games = match fs::read(&path) {
-            Ok(bytes) if file == PGN => read_pgn(&bytes)?,
-            Ok(_) => read_database(&path).map_err(|error| fault(format!("{what}: {error}")))?,
-            Err(_) => Vec::new(),
-        };
+            Ok(bytes) if file == PGN => read_pgn(&bytes),
+            Ok(_) => read_database(&path).map_err(Into::into),
+            Err(_) => Ok(Vec::new()),
+        }
+        .map_err(|error| fault(format!("{what}: {error}")))?;
         if saved.is_ok() {
             let place = games.iter().position(|game| *game == other);
             games.remove(place.ok_or_else(|| fault(format!("{what}: its game is missing")))?);
@@ -260,7 +258,7 @@ impl Pair {
         match reports.lines().collect::<Vec<_>>()[..] {
             ["start", "done"] => Ok(None),
             ["start", said] if said.starts_with("failed ") => Ok(Some(said.to_owned())),
-            _ => Err(format!("the other program says {reports:?}").into()),
+            _ => Err(fault(format!("the other program says {reports:?}"))),
         }
     }
 
@@ -270,7 +268,7 @@ impl Pair {
         stopped.go_on()?;
         match (refused, self.save_too()?) {
             (Some(_), None) => Ok(()),
-            said => Err(format!("the other program says {said:?}").into()),
+            said => Err(fault(format!("the other program says {said:?}"))),
         }
     }
 
@@ -289,8 +287,12 @@ impl Pair {
             thread::sleep(Duration::from_millis(300));
             let waits = !save.is_finished();
             stopped.go_on()?;
-            save.join().map_err(|_| "it has panicked")??;
-            waits.then_some(()).ok_or_else(|| "it did not wait".into())
+            save.join()
+                .map_err(|_| fault("the save has panicked"))?
+                .map_err(fault)?;
+            waits
+                .then_some(())
+                .ok_or_else(|| fault("the save did not wait"))
         })
     }
 
@@ -387,7 +389,7 @@ pub fn save_at_the_last_moment(name: &str) -> Result<Counts> {
         stopped.go_on()
     };
     let remove: Change<'_> = &|stopped| {
-        fs::remove_file(&path)?;
+        fs::remove_file(&path).map_err(fault)?;
         stopped.go_on()
     };
     let save: Change<'_> = &|stopped| pair.save_too_and_again(stopped);
@@ -407,9 +409,10 @@ pub fn save_at_the_last_moment(name: &str) -> Result<Counts> {
     for (how, change, stops, expected) in cases {
         for call in stops {
             let what = format!("{name}, {how} after {}", call.text);
-            change(pair.stop_after(call, &log)?)
-                .map_err(|problem| fault(format!("{what}: {problem}")))?;
-            let (done, found) = (pair.first_is_done()?, pair.versions(&foreign)?);
+            change(pair.stop_after(call, &log)?).map_err(|problem| format!("{problem}, {what}"))?;
+            let done = pair.first_is_done()?;
+            let found = pair.versions(&foreign);
+            let found = found.map_err(|problem| fault(format!("{what}: {problem}")))?;
             if done == (expected == STAYS) || found != expected {
                 return Err(fault(format!(
                     "{what}: {found:?} instead of {expected:?}, and it has saved: {done}"
@@ -500,15 +503,17 @@ pub fn export_meanwhile(name: &str) -> Result<Counts> {
             let export = export_pgn(&mut database, &path, &PendingWrite::default());
             stopped.go_on()?;
             let reports = fs::read_to_string(&report)?;
-            let games = fs::read(&path).map_or(Ok(Vec::new()), |bytes| read_pgn(&bytes))?;
+            let games = fs::read(&path).map_or(Ok(Vec::new()), |bytes| read_pgn(&bytes));
+            let what = format!("{name}, look {look}, links fail with {error}");
+            let games = games.map_err(|problem| fault(format!("{what}: {problem}")))?;
             let saved = reports.lines().any(|line| line == "done");
             let expected = [export.is_ok().then_some(&exported), saved.then_some(&own)];
             let expected = expected.into_iter().flatten().flatten().cloned();
             // Only the first error says that the drive cannot do it.
             if games != expected.collect::<Vec<_>>() || saved && error == "EIO" {
                 return Err(fault(format!(
-                    "{name}, look {look}, links fail with {error}: {} games are there. The save \
-                     says {reports:?}, and the export {export:?}",
+                    "{what}: {} games are there. The save says {reports:?}, and the export \
+                     {export:?}",
                     games.len()
                 )));
             }
@@ -586,11 +591,11 @@ pub fn kill_many_in_a_row(name: &str) -> Result<Counts> {
         fs::write(&report, "")?;
         record(&log, slice::from_ref(&kill), &command)?;
         let reports = fs::read_to_string(&report)?;
-        if reports != "start\n" || fs::read(root.join(PGN))? != content {
+        if reports != "start\n" || fs::read(root.join(PGN)).map_err(fault)? != content {
             return Err(format!("not killed before the change: {reports:?}").into());
         }
     }
-    let states = earlier_states(&root, PGN, DATA)?;
+    let states = earlier_states(&root, PGN, DATA).map_err(fault)?;
     if states.first() != versions.first() {
         return Err("the killed saves have not kept the state".into());
     }
@@ -601,7 +606,7 @@ pub fn kill_many_in_a_row(name: &str) -> Result<Counts> {
     if !save_with_history(&root.join(DATA), &root.join(PGN), &game(9000, 1, 40)?)? {
         return Err(fault("the next save gets a warning"));
     }
-    if earlier_states(&root, PGN, DATA)? != versions {
+    if earlier_states(&root, PGN, DATA).map_err(fault)? != versions {
         return Err(fault("the next save has changed the earlier states"));
     }
     Ok(Counts::from([("kills", KILLS)]))
@@ -771,7 +776,9 @@ fn save_with_history(data: &Path, path: &Path, game: &Game) -> Result<bool> {
         root: data,
         captured_at: 1_798_800_001,
     };
-    Ok(add_pgn_game(path, game, Some(history))?.1.is_none())
+    let saved = add_pgn_game(path, game, Some(history));
+    let (_, warning) = saved.map_err(|error| fault(format!("{}: {error}", path.display())))?;
+    Ok(warning.is_none())
 }
 
 /// The system cannot sync the name of the folder that a file has for its history, and has no state
@@ -820,13 +827,15 @@ pub fn save_with_the_same_key(name: &str) -> Result<Counts> {
             let stopped = Stopped::after_any(&log, &stops, &command)?;
             let stopped = stopped.ok_or_else(|| format!("no stop after {}", call.text))?;
             let what = format!("stopped after {}, ends there: {ends}", call.text);
-            let names = fs::read_dir(data.join("pgn-history"))?;
+            let names = fs::read_dir(data.join("pgn-history"))
+                .map_err(|error| fault(format!("{what}: {error}")))?;
             let names = names.map(|entry| Ok(entry?.file_name()));
             let names: Vec<_> = names.collect::<Result<_>>()?;
             let is_folder = |name: &&OsString| !name.as_encoded_bytes().starts_with(b".");
             let both = names.iter().filter(is_folder).count() == 2;
             if ends {
-                drop(stopped);
+                // Until it has ended, it can keep the next save of the first file away.
+                stopped.kill()?;
                 check_one_folder(&data, &other, 1, &what)?;
                 if !save_with_history(&data, &other, &new)? {
                     return Err(fault(format!("{what}: the other file gets a warning")));
@@ -845,7 +854,8 @@ pub fn save_with_the_same_key(name: &str) -> Result<Counts> {
                         thread::sleep(Duration::from_millis(1));
                     }
                     stopped.go_on()?;
-                    let saved = save.join().map_err(|_| "the other save panics")?;
+                    let panics = |_| fault(format!("{what}: the other save panics"));
+                    let saved = save.join().map_err(panics)?;
                     if saved != Ok(true) {
                         return Err(fault(format!("{what}: the other save says {saved:?}")));
                     }
@@ -874,16 +884,17 @@ pub fn save_with_the_same_key(name: &str) -> Result<Counts> {
 
 /// Fails if a file has not exactly one folder, or if the library does not find that many states.
 fn check_one_folder(data: &Path, path: &Path, states: usize, what: &str) -> Result<()> {
+    let wrong = |error: io::Error| fault(format!("{what}: {error}"));
     let mut folders = 0;
-    for entry in fs::read_dir(data.join("pgn-history"))? {
+    for entry in fs::read_dir(data.join("pgn-history")).map_err(wrong)? {
         let entry = entry?;
         // What a program leaves behind when it is stopped has such a name.
         if !entry.file_name().as_encoded_bytes().starts_with(b".") {
-            let owner = fs::read(entry.path().join("owner"))?;
+            let owner = fs::read(entry.path().join("owner")).map_err(wrong)?;
             folders += usize::from(owner == path.as_os_str().as_encoded_bytes());
         }
     }
-    let found = pgn_states(path, data)?.len();
+    let found = pgn_states(path, data).map_err(wrong)?.len();
     if (folders, found) != (1, states) {
         let name = path.file_name().unwrap_or_default().display();
         return Err(fault(format!(
@@ -901,7 +912,9 @@ fn check_promised(
     moments: [usize; 2],
 ) -> Result<()> {
     for (file, promised) in promised {
-        let found = pgn_states(&root.join(file), data)?.len();
+        let states = pgn_states(&root.join(file), data);
+        let states = states.map_err(|error| fault(format!("{file}: {error}")))?;
+        let found = states.len();
         if found < *promised {
             let problem = format!("{file} has {found} earlier states instead of {promised}");
             return Err(fault(format!("{problem}, others at the stops {moments:?}")));

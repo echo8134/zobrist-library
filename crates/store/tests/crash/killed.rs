@@ -3,8 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
@@ -16,8 +17,8 @@ use zobrist_store::{
 use crate::crashes::{Verdict, read_file};
 use crate::plan::{self, Action, DATABASE, Files, PGN, Plan, Saved, game};
 use crate::{
-    Counts, Directory, PLAN, REPORT, ROOT, Random, Result, fault, is_full, refuse_exchanges,
-    report, saver, write_tree,
+    Counts, Directory, PLAN, REPORT, ROOT, Random, Result, fault, gave_up, is_full,
+    refuse_exchanges, report, saver, write_tree,
 };
 
 /// The saves of one folder before the next one starts with few games again.
@@ -80,18 +81,37 @@ impl Running {
         fs::write(report, "")?;
         let mut command = saver(&format!("killed {task}"), root, report)?;
         command.stdout(Stdio::null()).stderr(Stdio::null());
-        let running = Self(command.spawn()?);
-        while !fs::read_to_string(report)?.starts_with("start\n") {
+        let mut running = Self(command.spawn()?);
+        loop {
+            let ended = running.0.try_wait()?;
+            // Read after that, so that nothing is missing that a program said before it ended.
+            if fs::read_to_string(report)?.starts_with("start\n") {
+                return Ok(running);
+            }
+            if let Some(status) = ended {
+                let problem = format!("the program ended before its first save with {status}");
+                return Err(problem.into());
+            }
             thread::sleep(Duration::from_micros(200));
         }
-        Ok(running)
+    }
+
+    /// Fails if the program has given up, because then it has found something wrong.
+    fn still_runs(&mut self) -> Result<()> {
+        // While Linux writes down the memory of a program after an abort, it still counts as running.
+        let state = fs::read_to_string(format!("/proc/{}/status", self.0.id())).unwrap_or_default();
+        if state.contains("CoreDumping:\t1") {
+            return Err(gave_up(self.0.wait()?));
+        }
+        match self.0.try_wait()? {
+            Some(status) => Err(gave_up(status)),
+            None => Ok(()),
+        }
     }
 
     /// Ends the program at once, whatever it does.
     fn kill(mut self) -> Result<()> {
-        if let Some(status) = self.0.try_wait()? {
-            return Err(format!("the program ended by itself with {status}").into());
-        }
+        self.still_runs()?;
         self.0.kill()?;
         self.0.wait()?;
         Ok(())
@@ -154,10 +174,9 @@ fn time_to_save(name: &str, kind: &str, task: &str, usual: usize) -> Result<usiz
         if text.lines().filter(|line| line.starts_with("done")).count() >= SAVES {
             break;
         }
-        if let Some(status) = running.0.try_wait()? {
-            let problem = format!("{name}: the program ended by itself with {status}, {text}");
-            return Err(fault(problem));
-        }
+        running
+            .still_runs()
+            .map_err(|problem| format!("{problem}, {name}, {text}"))?;
         thread::sleep(Duration::from_micros(200));
     }
     Ok(usize::try_from(start.elapsed().as_micros())?.max(usual))
@@ -194,7 +213,13 @@ pub fn kill(name: &str) -> Result<Counts> {
                     "{name}, round {round}, step {from} and {done} saves: {problem}"
                 ))
             };
-            killed.map_err(|error| context(format!("{error}, {text}")))?;
+            killed.map_err(|problem| {
+                format!("{problem}, {name}, round {round} from step {step}, {text}")
+            })?;
+            // The kill can come before a program that gave up has ended by itself.
+            if let Some(failure) = text.lines().find(|line| !["start", "done"].contains(line)) {
+                return Err(context(failure.to_owned()));
+            }
             let done = step + text.lines().filter(|line| *line == "done").count() as u64;
             let games = read(&root, file).map_err(|error| context(error.to_string()))?;
             let fits = |steps| -> Result<bool> {
@@ -303,7 +328,7 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
             Vec::new()
         } else {
             action.run(&root, &Files::new())?;
-            read(&root, file)?
+            read(&root, file).map_err(|error| fault(format!("{name}: the first games: {error}")))?
         };
         let writers = 2 + random.below(2) as u64;
         let mut running = BTreeMap::new();
@@ -335,7 +360,7 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
                             .map(str::to_owned)
                     })
                     .collect();
-                fault(format!("{name}: {error}, {all:?}"))
+                format!("{error}, {name}, {all:?}")
             })?;
             *counts.entry("kills").or_default() += 1;
         }
@@ -364,12 +389,14 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
         // The next save works and removes what the killed programs left.
         let extra = own_game(9, 0, 1)?;
         let path = root.join(file);
-        if file == PGN {
-            add_pgn_game(&path, &extra, None)?;
+        let saved = if file == PGN {
+            add_pgn_game(&path, &extra, None).map(|_| ())
         } else {
-            append_database_game(&path, &extra)?;
-        }
-        if read(&root, file)? != [games, vec![extra]].concat() {
+            append_database_game(&path, &extra).map(|_| ())
+        };
+        let found = saved.map_err(Into::into).and_then(|()| read(&root, file));
+        let found = found.map_err(|error| fault(format!("{name}: the next save: {error}")))?;
+        if found != [games, vec![extra]].concat() {
             return Err(fault(format!(
                 "{name}: the next save has changed other games"
             )));
@@ -382,7 +409,8 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
 }
 
 /// Takes the games out that this program has saved. Each has to be there once as it was reported, or
-/// as the program was saving it when it ended.
+/// as the program was saving it when it ended. What the program itself found wrong after a save
+/// counts even if the file is right by now.
 fn take_games_of(
     writer: u64,
     text: &str,
@@ -402,7 +430,8 @@ fn take_games_of(
                 told.entry(number.parse()?).or_default()[1] = version.parse()?;
             }
             ["refused", ..] => *counts.entry("refused-saves").or_default() += 1,
-            _ => {}
+            ["start"] => {}
+            _ => return Err(format!("program {writer} reported: {line}").into()),
         }
     }
     for (number, versions) in told {
@@ -463,7 +492,7 @@ pub fn fill_disk(name: &str) -> Result<Counts> {
             fs::create_dir(&end)?;
             let script = "mount -t tmpfs -o size=\"$1\" none \"$2\" || exit 9
                 cp -a \"$3/.\" \"$2\" 2>/dev/null || exit 8
-                \"$5\" --exact saves --ignored >/dev/null 2>&1
+                \"$5\" --exact saves --ignored >/dev/null 2>&1 || exit $?
                 cp -a \"$2/.\" \"$4\" || exit 7";
             let output = Command::new("unshare")
                 .args(["-rm", "sh", "-c", script, "sh", &(pages * 4096).to_string()])
@@ -480,6 +509,9 @@ pub fn fill_disk(name: &str) -> Result<Counts> {
                     fs::remove_dir_all(&end)?;
                     continue;
                 }
+                // A shell adds 128 to the number of a signal.
+                Some(code @ 129..) => return Err(gave_up(ExitStatus::from_raw(code - 128))),
+                Some(101) => return Err(gave_up(ExitStatus::from_raw(101 << 8))),
                 code => {
                     let error = String::from_utf8_lossy(&output.stderr).into_owned();
                     return Err(format!("no small drive, {code:?}: {error}").into());

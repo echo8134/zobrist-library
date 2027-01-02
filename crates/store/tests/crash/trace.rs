@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader};
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::Result;
 use crate::disk::{Disk, Id, ROOT};
 use crate::plan::{DATABASE, LINK};
+use crate::{Result, gave_up};
 
 /// The calls that change files, read them, lock them or say which file another call means. One that
 /// changes a file and is missing here shows when the disk of the model differs from the real folder in
@@ -56,14 +57,23 @@ pub fn record(log: &Path, refusals: &[Refusal], command: &Command) -> Result<()>
     for refusal in refusals {
         strace.args(["-e", &format!("inject={}", injection(refusal))]);
     }
+    // If `strace` does not start, the log of an earlier program must not stand for this one.
+    fs::write(log, "")?;
     // The command can fail because of a refusal. What it reports about its saves counts.
     let output = wrap(strace, command)
         .output()
         .map_err(|error| format!("These tests need strace: {error}"))?;
-    if !log.try_exists()? || log.metadata()?.len() == 0 {
+    if log.metadata()?.len() == 0 {
         return Err(format!("no log: {}", String::from_utf8_lossy(&output.stderr)).into());
     }
-    Ok(())
+    // `strace` ends as the command has ended.
+    let status = output.status;
+    let mut numbered = refusals.iter().filter(|refusal| refusal.number.is_some());
+    let as_wanted = match status.signal() {
+        Some(signal) => signal == 9 && numbered.any(|refusal| refusal.error == KILLED),
+        None => status.success() || numbered.any(|refusal| refusal.error != KILLED),
+    };
+    as_wanted.then_some(()).ok_or_else(|| gave_up(status))
 }
 
 /// A program that stands still after some of its calls.
@@ -124,13 +134,22 @@ impl<'a> Stopped<'a> {
     pub fn go_on_to(&mut self, stop: usize) -> Result<bool> {
         let start = Instant::now();
         loop {
-            let ended = self.strace.try_wait()?.is_some();
+            let ended = self.strace.try_wait()?;
             let log = fs::read_to_string(self.log)?;
+            if let Some(status) = ended {
+                // Without a line `strace` has not even started the program.
+                if log.is_empty() {
+                    return Err("no log, strace did not start".into());
+                }
+                if !status.success() {
+                    return Err(gave_up(status));
+                }
+            }
             let stops = stops(&log);
             if stops.len() >= stop {
                 return Ok(true);
             }
-            if ended {
+            if ended.is_some() {
                 return Ok(false);
             }
             // Once for each stop: a second signal could take back the next stop before it begins.
@@ -166,6 +185,26 @@ impl Drop for Stopped<'_> {
             self.strace.wait().ok();
         }
     }
+}
+
+/// No signal reaches the one that stopped first once it has ended.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+fn wakes_the_one_that_stopped_last() -> Result<()> {
+    let folder = crate::Directory::new("wakes")?;
+    let (log, root) = (folder.beside("log"), folder.root());
+    let mut command = Command::new("sh");
+    let two = "(echo > \"$1/one\"); (echo > \"$1/two\")";
+    command.args(["-c", two, "sh"]).arg(&root);
+    let stopped = Stopped::after(&log, &[], "write", 1, &command)?;
+    stopped.ok_or("no stop")?.go_on()?;
+    let log = fs::read_to_string(log)?;
+    let stops = log.lines();
+    let stops = stops.filter_map(|line| line.strip_suffix(" --- stopped by SIGSTOP ---"));
+    let stops: Vec<_> = stops.collect();
+    assert!(stops.len() == 2 && stops[0] != stops[1], "{log}");
+    assert!(root.join("two").try_exists()?);
+    Ok(())
 }
 
 /// False if the program has already ended.

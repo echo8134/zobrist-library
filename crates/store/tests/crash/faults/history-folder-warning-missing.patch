@@ -1,0 +1,17 @@
+A save gives no warning if the name of a new history folder can neither be synced nor written again.
+Noticed by: unsynced_folder_history
+
+diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
+--- a/crates/store/src/pgn_history.rs
++++ b/crates/store/src/pgn_history.rs
+@@ -256,7 +256,9 @@ impl StateFolder {
+         let synced = sync_name(&self.path);
+         #[cfg(target_os = "linux")]
+         if synced.is_err() {
+-            self.write_name_again().ok();
++            if self.write_name_again().is_err() {
++                return Ok(());
++            }
+         }
+         synced
+     }
