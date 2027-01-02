@@ -349,7 +349,7 @@ fn fill("""),
     64: ("samples", "codec",
          "write_string(games, &fen.to_string());",
          'write_string(games, &fen.to_string().replace(" 13 40", " 0 40"));'),
-    65: ("samples", "codec", "builder.finish(header.result)", "builder.finish(Outcome::Unknown)"),
+    65: ("samples", "codec", "builder.finish(self.result)", "builder.finish(Outcome::Unknown)"),
 
     66: ("durability", "storage",
          "if crc32fast::hash(&bytes) != self.blocks.checksums[number] {",

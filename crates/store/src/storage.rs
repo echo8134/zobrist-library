@@ -9,7 +9,9 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::codec::damaged;
-use crate::{DatabaseId, MAGIC, OpenError, Stopped, VERSION, index_file, packing, read_bytes};
+use crate::{
+    DatabaseId, MAGIC, OpenError, PendingWrite, Stopped, VERSION, index_file, packing, read_bytes,
+};
 
 pub(super) const PARTS: usize = 5;
 pub(super) const GAMES: usize = 0;
@@ -227,12 +229,57 @@ impl Place {
     pub(super) fn at(source: &Source, offset: u64) -> Result<Self, OpenError> {
         let mut place = [0; 16];
         source.read(&mut place, offset)?;
-        let mut place = place.as_slice();
+        Ok(Self::from_bytes(&place)?)
+    }
+
+    fn from_bytes(mut place: &[u8]) -> io::Result<Self> {
+        let place = &mut place;
         Ok(Self {
-            offset: u64::from_le_bytes(read_bytes(&mut place)?),
-            length: u32::from_le_bytes(read_bytes(&mut place)?),
-            checksum: u32::from_le_bytes(read_bytes(&mut place)?),
+            offset: u64::from_le_bytes(read_bytes(place)?),
+            length: u32::from_le_bytes(read_bytes(place)?),
+            checksum: u32::from_le_bytes(read_bytes(place)?),
         })
+    }
+
+    /// Goes through the saves in this part of the file, from the last to the first, until `take` has
+    /// what it needs. Each has its own place behind its state, which fits where it lies, and a
+    /// record with a checksum. The state itself can be damaged. Only a rescue looks for saves here.
+    pub(super) fn search<T>(
+        source: &Source,
+        range: Range<u64>,
+        task: &PendingWrite,
+        mut take: impl FnMut(Self) -> Option<T>,
+    ) -> io::Result<Option<T>> {
+        const AT_ONCE: u64 = 1024 * 1024;
+        let first = range.start.max(HEADER);
+        let mut end = range.end;
+        let mut bytes = Vec::new();
+        while end >= first + PLACE {
+            task.check()?;
+            // A place can begin in these bytes and end in those read before.
+            let start = end.saturating_sub(AT_ONCE).max(first);
+            bytes.resize(usize::try_from(end - start).map_err(io::Error::other)?, 0);
+            if source.read(&mut bytes, start).is_ok() {
+                for (at, place) in bytes.array_windows::<16>().enumerate().rev() {
+                    let place = Self::from_bytes(place)?;
+                    let own = place.offset.checked_add(u64::from(place.length) + PLACE);
+                    if own == Some(start + at as u64)
+                        && place.offset >= first
+                        && Save::read(VERSION, source, place.offset).is_ok()
+                    {
+                        task.check()?;
+                        if let Some(taken) = take(place) {
+                            return Ok(Some(taken));
+                        }
+                    }
+                }
+            }
+            if start == first {
+                break;
+            }
+            end = start + PLACE - 1;
+        }
+        Ok(None)
     }
 
     pub(super) fn bytes(self) -> [u8; 16] {
@@ -304,6 +351,9 @@ pub(super) struct Blocks {
     checksums: Vec<u32>,
     /// Whether the segment has an earlier format version, which did not pack its blocks.
     unpacked: bool,
+    /// Whether the table does not fit its checksum in the state. The blocks can then be those of
+    /// another save. Only a rescue reads them.
+    pub unproven: bool,
 }
 
 impl Blocks {
@@ -362,7 +412,7 @@ impl Blocks {
         Self {
             ends,
             checksums,
-            unpacked: false,
+            ..Self::default()
         }
     }
 
@@ -376,6 +426,7 @@ impl Blocks {
                 .collect::<io::Result<_>>()?,
             checksums,
             unpacked: true,
+            unproven: false,
         })
     }
 }
@@ -579,6 +630,21 @@ impl State {
         source: &Source,
         place: Place,
     ) -> Result<Self, OpenError> {
+        Self::with_tables(version, source, place, true)
+    }
+
+    /// Reads a state also if the table of a segment is damaged. This loses only the blocks whose
+    /// entries are damaged, but nothing ties the others to this state any more.
+    pub(super) fn of_rescue(source: &Source, place: Place) -> Result<Self, OpenError> {
+        Self::with_tables(VERSION, source, place, false)
+    }
+
+    fn with_tables(
+        version: u32,
+        source: &Source,
+        place: Place,
+        sound: bool,
+    ) -> Result<Self, OpenError> {
         let packed = version >= 4;
         let (segment_entry, block_entry) = if packed {
             (SEGMENT_ENTRY, 8)
@@ -649,18 +715,23 @@ impl State {
             }
             let table_length = usize::try_from(table_length).map_err(|_| OpenError::Damaged)?;
             let mut table = vec![0; table_length];
-            source.read(&mut table, segment.offset + segment.packed)?;
-            if crc32fast::hash(&table) != segment.checksum {
+            let read = source.read(&mut table, segment.offset + segment.packed);
+            if sound {
+                read?;
+            }
+            let unproven = crc32fast::hash(&table) != segment.checksum;
+            if sound && unproven {
                 return Err(OpenError::Damaged);
             }
-            let blocks = if packed {
+            let mut blocks = if packed {
                 Blocks::from_table(&table)
             } else {
                 Blocks::from_checksums(&table, length)?
             };
-            if u64::from(blocks.end()) != segment.packed {
+            if sound && u64::from(blocks.end()) != segment.packed {
                 return Err(OpenError::Damaged);
             }
+            blocks.unproven = unproven;
             state.add(segment, Arc::new(blocks));
         }
         for _ in 0..indexes {
