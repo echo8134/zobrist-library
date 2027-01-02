@@ -344,6 +344,10 @@ impl Addition {
     }
 }
 
+/// What Windows says when another program has the file open and that does not allow this.
+#[cfg(windows)]
+const SHARING_VIOLATION: i32 = 32;
+
 /// Opens the collection for writing, and tells whether its file can be changed in place. No other
 /// save can change or replace it while the file is open. Returns nothing if Windows has readers that
 /// prevent this, or if the file there has another name. Then [`open_to_replace`] can open it.
@@ -354,7 +358,6 @@ fn open_alone(path: &Path) -> io::Result<Option<(Locked, bool)>> {
     {
         use std::os::windows::fs::OpenOptionsExt as _;
         const READ_AND_DELETE: u32 = 1 | 4;
-        const SHARING_VIOLATION: i32 = 32;
         // A lock would stop the readers. Denying write access stops only other appends.
         match options.share_mode(READ_AND_DELETE).open(path) {
             Err(error) if error.raw_os_error() == Some(SHARING_VIOLATION) => Ok(None),
@@ -392,6 +395,7 @@ fn keep_alone(path: &Path, file: File) -> io::Result<(Locked, bool)> {
 }
 
 /// Opens a collection that a new file will replace. Returns also what it looks like now.
+/// Fails with [`io::ErrorKind::WouldBlock`] while another save changes it in place.
 pub(super) fn open_to_replace(path: &Path) -> io::Result<(Locked, fs::Metadata)> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -407,7 +411,14 @@ pub(super) fn open_to_replace(path: &Path) -> io::Result<(Locked, fs::Metadata)>
         const READ_AND_DELETE: u32 = 1 | 4;
         options.share_mode(READ_AND_DELETE);
     }
-    let source = Locked(options.open(path)?);
+    let opened = options.open(path);
+    // Readers do not stop this. Another save that writes into the file does.
+    #[cfg(windows)]
+    let opened = opened.map_err(|error| match error.raw_os_error() {
+        Some(SHARING_VIOLATION) => io::ErrorKind::WouldBlock.into(),
+        _ => error,
+    });
+    let source = Locked(opened?);
     #[cfg(unix)]
     source.try_lock()?;
     let original = source.metadata()?;
@@ -963,6 +974,7 @@ fn publish_replacement(
     #[cfg(windows)]
     {
         // A replacement may have the same size and timestamps, but its header names another state.
+        #[expect(clippy::cast_possible_truncation, reason = "The header has 28 bytes.")]
         const HEADER: usize = crate::storage::HEADER as usize;
         let header = |mut file: &File| {
             file.rewind()?;
@@ -1091,6 +1103,10 @@ fn take_place_by(
 /// moment, its name can go on opening the earlier one, and it can seem to be missing. A rename does
 /// neither.
 #[cfg(not(target_os = "linux"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Where a save can take the place of the file, it can fail at it."
+)]
 pub(super) fn take_place(
     _staging: &StagingDirectory,
     _prepared: &Path,
@@ -1144,28 +1160,56 @@ fn is_empty_file(path: &Path) -> io::Result<bool> {
     Ok(found.is_file() && found.len() == 0)
 }
 
+/// Whether this is what a save can have left: an empty file, or a folder with nothing but empty
+/// folders. Those of another user can be closed to this one, and then nobody can tell them from
+/// empty ones.
+fn is_left_by_a_save(lock: &Path) -> io::Result<bool> {
+    let look_into = |folder: &Path| match fs::read_dir(folder) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        inside => inside.map(Some),
+    };
+    let found = fs::symlink_metadata(lock)?;
+    if !found.is_dir() {
+        return Ok(found.is_file() && found.len() == 0);
+    }
+    for inside in look_into(lock)?.into_iter().flatten() {
+        let inside = inside?;
+        if !inside.file_type()?.is_dir() {
+            return Ok(false);
+        }
+        // While a save removes the folder, reading it can fail. That says nothing about what is in it.
+        if let Some(further) = look_into(&inside.path())?.into_iter().flatten().next() {
+            further?;
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Explains why nothing was saved. The player may delete only what a save can have left.
 fn in_the_way(lock: &Path) -> io::Error {
-    let is_empty =
-        |folder: PathBuf| fs::read_dir(folder).is_ok_and(|mut inside| inside.next().is_none());
-    let is_left = match fs::symlink_metadata(lock) {
-        // The other save has just removed it.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+    let advice = match is_left_by_a_save(lock) {
+        // The other save has removed it since the first look. The next one can already have put a
+        // file in the place of the folder.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
             return io::ErrorKind::WouldBlock.into();
         }
-        Ok(found) if found.is_dir() => fs::read_dir(lock).is_ok_and(|mut inside| {
-            inside.all(|entry| entry.is_ok_and(|entry| is_empty(entry.path())))
-        }),
-        found => found.is_ok_and(|found| found.is_file() && found.len() == 0),
-    };
-    let advice = if is_left {
-        "Another program is saving this file, or a stopped one has left it. If no other program is \
-         saving, delete it and try again."
-    } else {
-        "A save needs this name for a moment. Move or rename what is there, and try again."
+        Ok(true) => {
+            "Another program is saving this file, or a stopped one has left it. If no other program \
+             is saving, delete it and try again."
+        }
+        Ok(false) | Err(_) => {
+            "A save needs this name for a moment. Move or rename what is there, and try again."
+        }
     };
     io::Error::other(format!(
-        "Nothing was saved, because {} is in the way. {advice}",
+        "Nothing was saved, because {} is in the way. Your file manager may hide it, because its \
+         name begins with a dot. {advice}",
         lock.display()
     ))
 }
@@ -1181,8 +1225,6 @@ fn in_the_way(lock: &Path) -> io::Error {
 pub(super) fn replace_alone(path: &Path, has_locks: bool) -> io::Result<ReplaceLock> {
     #[cfg(windows)]
     const DELETE_ON_CLOSE: u32 = 0x0400_0000;
-    #[cfg(windows)]
-    const SHARING_VIOLATION: i32 = 32;
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let name = name.to_string_lossy();
     // The longest names leave no room for more. Files whose names begin alike can share a lock.
@@ -1226,7 +1268,15 @@ pub(super) fn replace_alone(path: &Path, has_locks: bool) -> io::Result<ReplaceL
             // A file with content belongs to somebody else.
             is_empty_file(&path_of_lock).and_then(|is_empty| {
                 if is_empty {
-                    options.open(&path_of_lock)
+                    // Another user can have left it, or a folder has taken its place since.
+                    options.open(&path_of_lock).map_err(|error| {
+                        use io::ErrorKind::{IsADirectory, PermissionDenied};
+                        if matches!(error.kind(), IsADirectory | PermissionDenied) {
+                            in_the_way(&path_of_lock)
+                        } else {
+                            error
+                        }
+                    })
                 } else {
                     Err(in_the_way(&path_of_lock))
                 }
@@ -1617,6 +1667,31 @@ mod tests {
         Ok(())
     }
 
+    /// Whoever is refused can try again, and an app has to be able to tell that on every system.
+    #[test]
+    fn what_comes_while_games_go_into_the_same_file_is_told_that_it_is_busy() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("busy.zobrist"))?;
+        let path = root.0.join("games");
+        DatabaseWriter::create(&path)?.finish()?;
+        let task = PendingWrite::default();
+        let append = || append_database_game(&path, &game("theirs")).map(drop);
+        let upgrade = || crate::upgrade_database(&path, &PendingWrite::default());
+
+        let ours = game("ours");
+        let mut running = Addition::to(&path, None, &task)?;
+        assert!(running.replacement.is_none(), "it writes another file");
+        let refused = [append(), upgrade()].map(|refused| refused.unwrap_err().kind());
+        assert_eq!(refused, [io::ErrorKind::WouldBlock; 2]);
+        running.growth.push(&ours)?;
+        let sync_error = running.finish(&task, 1, |added| *added == ours, |_| Ok(()))?;
+        assert!(sync_error.is_none());
+
+        append()?;
+        upgrade()?;
+        assert_eq!(names(&path)?, ["ours", "theirs"]);
+        Ok(())
+    }
+
     /// The other save ends between the two calls that open and lock the file.
     #[test]
     fn a_file_that_another_save_has_replaced_is_not_saved_to() -> io::Result<()> {
@@ -1849,13 +1924,23 @@ mod tests {
                         // Most tries fail, because another thread holds the lock.
                         while tries < 3_000 || saves < 25 {
                             tries += 1;
-                            if let Ok(_alone) = replace_alone(path, has_locks) {
-                                assert_eq!(now.fetch_add(1, SeqCst), 0);
-                                std::thread::yield_now();
-                                now.fetch_sub(1, SeqCst);
-                                saves += 1;
-                            } else {
-                                std::thread::yield_now();
+                            match replace_alone(path, has_locks) {
+                                Ok(_alone) => {
+                                    assert_eq!(now.fetch_add(1, SeqCst), 0);
+                                    std::thread::yield_now();
+                                    now.fetch_sub(1, SeqCst);
+                                    saves += 1;
+                                }
+                                // Only saves have been there, so nobody has to move anything. All
+                                // drives of Windows have locks, so its folders do not count.
+                                Err(refused) => {
+                                    let is_busy = refused.kind() == io::ErrorKind::WouldBlock
+                                        || refused
+                                            .to_string()
+                                            .contains("Another program is saving");
+                                    assert!(is_busy || cfg!(windows), "{savers:?}: {refused}");
+                                    std::thread::yield_now();
+                                }
                             }
                             // A lock that stays behind would keep everybody out from then on.
                             let waited = start.elapsed();

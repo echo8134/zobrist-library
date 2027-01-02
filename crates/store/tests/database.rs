@@ -3330,6 +3330,45 @@ fn what_somebody_else_has_at_the_name_of_the_lock_stays_there() {
     assert_eq!(read(&path).unwrap(), games);
 }
 
+/// The save that has the lock ends while another one looks at it. Then nothing is in the way any
+/// more. On a drive without locks the lock is a folder.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lock_that_goes_away_during_the_look_at_it_is_not_in_the_way() {
+    use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition};
+
+    let directory = Directory::new("lock-goes-away").unwrap();
+    let path = directory.0.join("games.pgn");
+    fs::create_dir(directory.0.join(".games.pgn.zobrist-lock")).unwrap();
+    let save = |refused: &[_]| {
+        let mut batch = PgnBatch::new().unwrap();
+        batch.push("[Result \"1-0\"]\n\n1. e4 1-0\n").unwrap();
+        let no_locks = (libc::SYS_flock, libc::EOPNOTSUPP, Vec::new());
+        let calls = [&[no_locks], refused].concat();
+        let saved = refusing_some(&calls, || batch.append_to(&path, None).map(drop));
+        saved.unwrap_err().to_string()
+    };
+    let in_the_way = save(&[]);
+    assert!(in_the_way.contains("delete it"), "{in_the_way}");
+    let folder = u64::from(libc::O_DIRECTORY.unsigned_abs());
+    let opens_folder = SeccompCondition::new(
+        2,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::MaskedEq(folder),
+        folder,
+    );
+    let opens_folder = SeccompRule::new(vec![opens_folder.unwrap()]).unwrap();
+    // It is gone, or the next save has put a file there.
+    for error in [libc::ENOENT, libc::ENOTDIR] {
+        let busy = save(&[(libc::SYS_openat, error, vec![opens_folder.clone()])]);
+        assert_eq!(
+            busy,
+            "The file changed while it was being saved. Try again."
+        );
+    }
+    assert!(!path.try_exists().unwrap());
+}
+
 /// Most network folders answer like this.
 #[cfg(target_os = "linux")]
 #[test]
