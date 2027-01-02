@@ -213,6 +213,10 @@ pub fn save(
         }
         Ok(())
     })?;
+    let is_refused = refusals.iter().any(|refusal| refusal.number.is_some());
+    if !is_refused && reports.iter().any(|said| said.starts_with("failed")) {
+        return Err(fault(format!("{plan} says {reports:?}")));
+    }
     Ok((calls, reports))
 }
 
