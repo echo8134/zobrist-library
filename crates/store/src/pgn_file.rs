@@ -855,9 +855,16 @@ pub fn resolve_file(path: &Path) -> io::Result<PathBuf> {
 
 /// Follows symbolic links to the file that a target names.
 fn destination(target: &Path) -> io::Result<PathBuf> {
+    destination_by(target, resolve_file)
+}
+
+fn destination_by(
+    target: &Path,
+    look: impl Fn(&Path) -> io::Result<PathBuf>,
+) -> io::Result<PathBuf> {
     let mut target = std::path::absolute(target)?;
     loop {
-        match resolve_file(&target) {
+        match look(&target) {
             Ok(destination) => return Ok(destination),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -866,7 +873,8 @@ fn destination(target: &Path) -> io::Result<PathBuf> {
         match target.read_link() {
             Ok(destination) => target.set_file_name(destination),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(target),
-            Err(error) => return Err(error),
+            // Another save has created the file since the first look, so it is no link.
+            Err(_) => return look(&target),
         }
     }
 }
@@ -1090,6 +1098,21 @@ mod tests {
     use crate::add_pgn_game;
     use zobrist_core::game::{GameBuilder, Outcome};
     use zobrist_core::rules::ChessPosition;
+
+    #[test]
+    fn a_file_that_another_save_creates_during_the_look_is_found() -> io::Result<()> {
+        let root = StagingDirectory::beside(&std::env::temp_dir().join("appears.pgn"))?;
+        let path = root.0.join("games.pgn");
+        let look = |path: &Path| {
+            let found = resolve_file(path);
+            if found.is_err() {
+                fs::write(path, "theirs")?;
+            }
+            found
+        };
+        assert_eq!(destination_by(&path, look)?, path.canonicalize()?);
+        Ok(())
+    }
 
     /// The check reads the file that was opened, so it cannot notice this.
     #[test]
