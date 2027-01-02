@@ -1,74 +1,28 @@
-name: ci
+name: trial of the lock on exFAT
 on:
   push:
-    branches: [main]
-  pull_request:
-
+    branches: [trial/exfat-under-the-lock]
 permissions:
   contents: read
-
-# A new push to a pull request replaces its earlier run. Every commit on main keeps its own run,
-# so a merge that breaks main can be told from the one before and the one after.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  NEXTEST_PROFILE: ci
-
 jobs:
-  libraries:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
-        with:
-          tool: cargo-nextest@0.9.152,cargo-deny@0.22.3
-          fallback: none
-      # The crash tests record every call of a save with it.
-      - run: sudo apt-get update --quiet && sudo apt-get install --yes --no-install-recommends strace
-      - run: scripts/check.sh --all
-      # The web client compiles this crate to WebAssembly, and no other check builds it that way.
-      - run: rustup target add wasm32-unknown-unknown
-      - run: cargo clippy --package zobrist-core --target wasm32-unknown-unknown --all-features --locked -- -D warnings
-
-  # The gate above runs on Linux. These run the same tests on the other two systems that Zobrist is
-  # released for, where saving, locking and replacing a file work differently.
-  cross-check:
+  exfat:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - { name: "91537d0 only the test", commit: 91537d0ff78ad876e2bb9b94c645bf2736061d15, run: "cargo test --locked -p zobrist-store --test exfat" }
+          - { name: "42c291f 15 rounds", commit: 42c291f7af1bfcab49f486c52c8354157a230b41, run: "cargo test --locked -p zobrist-store --test exfat --no-run && for i in $(seq 15); do cargo test --locked -q -p zobrist-store --test exfat || exit 1; done" }
+          - { name: "42c291f all tests", commit: 42c291f7af1bfcab49f486c52c8354157a230b41, run: "cargo test --locked --no-fail-fast -p zobrist-store && cargo clippy --locked -p zobrist-store --all-targets --all-features -- -D warnings" }
+    name: ${{ matrix.name }}
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - run: git checkout -q ${{ matrix.commit }} && git log --oneline -1
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
-          tool: cargo-nextest@0.9.152
-          fallback: none
-      # A lint sees only the code of the system that it runs on, and each of these has its own code
-      # for putting a file in place.
-      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - run: cargo nextest run --workspace --all-features --locked
-      - run: cargo test --workspace --doc --all-features --locked
-
-  # The rule for main requires this job by its name. Without always() it would be skipped after a
-  # red job, and GitHub counts a skipped job as passed.
-  check:
-    needs: [libraries, cross-check]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - run: test "$LIBRARIES" = success && test "$CROSS_CHECK" = success
-        env:
-          LIBRARIES: ${{ needs.libraries.result }}
-          CROSS_CHECK: ${{ needs.cross-check.result }}
+          components: clippy
+      - run: ${{ matrix.run }}
