@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::disk::{Disk, Id, ROOT};
 use crate::plan::{DATABASE, LINK};
-use crate::{Result, gave_up};
+use crate::{Result, fault, gave_up};
 
 /// The calls that change files, read them, lock them or say which file another call means. One that
 /// changes a file and is missing here shows when the disk of the model differs from the real folder in
@@ -65,6 +65,11 @@ pub fn record(log: &Path, refusals: &[Refusal], command: &Command) -> Result<()>
         .map_err(|error| format!("These tests need strace: {error}"))?;
     if log.metadata()?.len() == 0 {
         return Err(format!("no log: {}", String::from_utf8_lossy(&output.stderr)).into());
+    }
+    // A save may fail because of a refused call, but it must not panic.
+    let said = String::from_utf8_lossy(&output.stderr);
+    if let Some(panic) = said.lines().find(|line| line.contains("panicked at")) {
+        return Err(fault(panic));
     }
     // `strace` ends as the command has ended.
     let status = output.status;
